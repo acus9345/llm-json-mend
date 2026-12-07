@@ -1,5 +1,10 @@
 ﻿# Changelog
 
+## [0.3.2] - 2026-12-07
+
+### Fixed
+- Fix inline fences inside JSON strings, non-JSON fence fallback, leading-comment brackets/scalars, missing commas before quoted keys, arbitrary-length numbers and signed Infinity/NaN, and PromiseLike/DeepPartial handling.
+
 ## [0.3.1] - 2026-11-25
 
 ### Fixed
@@ -9,6 +14,11 @@
 
 - No library changes. First release published from GitHub Actions with npm trusted publishing, so it carries a provenance attestation that links it to the exact commit and workflow that built it.
 
+## [0.3.2] - 2026-12-07
+
+### Fixed
+- Fix inline fences inside JSON strings, non-JSON fence fallback, leading-comment brackets/scalars, missing commas before quoted keys, arbitrary-length numbers and signed Infinity/NaN, and PromiseLike/DeepPartial handling.
+
 ## [0.3.1] - 2026-11-25
 
 ### Fixed
@@ -17,6 +27,11 @@
 ## 0.2.1
 
 - Tagged on GitHub but never published to npm: the first trusted-publishing attempt was rejected. 0.2.2 is the same code.
+
+## [0.3.2] - 2026-12-07
+
+### Fixed
+- Fix inline fences inside JSON strings, non-JSON fence fallback, leading-comment brackets/scalars, missing commas before quoted keys, arbitrary-length numbers and signed Infinity/NaN, and PromiseLike/DeepPartial handling.
 
 ## [0.3.1] - 2026-11-25
 
@@ -32,6 +47,11 @@
 - `parsePartial<T>` now returns `DeepPartial<T> | undefined`, matching what a half-streamed value can actually look like.
 - The "No JSON value found" error now quotes the start of the input.
 - `extractJsonText` returns just the JSON span, not everything after it.
+
+## [0.3.2] - 2026-12-07
+
+### Fixed
+- Fix inline fences inside JSON strings, non-JSON fence fallback, leading-comment brackets/scalars, missing commas before quoted keys, arbitrary-length numbers and signed Infinity/NaN, and PromiseLike/DeepPartial handling.
 
 ## [0.3.1] - 2026-11-25
 
