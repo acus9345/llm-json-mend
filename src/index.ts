@@ -31,9 +31,11 @@ export type Schema<T> = SafeParseSchema<T> | StandardSchemaV1<T>;
  */
 export type DeepPartial<T> = T extends (infer U)[]
   ? DeepPartial<U>[]
-  : T extends object
-    ? { [K in keyof T]?: DeepPartial<T[K]> }
-    : T;
+  : T extends readonly (infer U)[]
+    ? readonly DeepPartial<U>[]
+    : T extends object
+      ? { [K in keyof T]?: DeepPartial<T[K]> }
+      : T;
 
 export type SafeResult<T> =
   | { success: true; data: T; repaired: boolean }
@@ -131,7 +133,7 @@ function validate<T>(
     const result = schema["~standard"].validate(data);
     const finish = (r: StandardResult<T>): Validation<T> =>
       r.issues ? { ok: false, issues: r.issues } : { ok: true, value: r.value };
-    return result instanceof Promise ? result.then(finish) : finish(result);
+    return isPromiseLike(result) ? Promise.resolve(result).then(finish) : finish(result);
   }
   const zodLike = schema as SafeParseSchema<T> & {
     safeParseAsync?: (data: unknown) => Promise<ReturnType<SafeParseSchema<T>["safeParse"]>>;
@@ -168,6 +170,15 @@ function pathKey(segment: unknown): string {
   return typeof segment === "object" && segment !== null && "key" in segment
     ? String(segment.key)
     : String(segment);
+}
+
+function isPromiseLike(value: unknown): value is PromiseLike<unknown> {
+  return (
+    (typeof value === "object" || typeof value === "function") &&
+    value !== null &&
+    "then" in value &&
+    typeof (value as { then?: unknown }).then === "function"
+  );
 }
 
 function toMendError(error: unknown): JsonMendError {

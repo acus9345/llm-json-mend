@@ -47,9 +47,14 @@ const LITERALS = new Map<string, unknown>([
   ["None", null],
   ["undefined", null],
   ["NaN", null],
+  ["+NaN", null],
+  ["-NaN", null],
   ["Infinity", null],
+  ["+Infinity", null],
+  ["-Infinity", null],
 ]);
 const ELLIPSES = ["...", "…"];
+const NUMBER_RE = /[-+]?(?:\d+\.?\d*|\.\d+)?(?:[eE][-+]?\d*)?/y;
 
 /** Thrown when no JSON value can be recovered from the input. */
 export class JsonMendError extends Error {
@@ -62,18 +67,23 @@ export class JsonMendError extends Error {
   }
 }
 
+interface FenceMatch {
+  text: string;
+  preferred: boolean;
+}
+
 /**
  * The markdown fence to read from: the first one tagged `json`/`jsonc`/`json5`,
  * else the first one containing `{` or `[`. A fence may be unclosed (streaming).
  */
-function fenceContent(text: string): string | undefined {
-  let fallback: string | undefined;
+function fenceContent(text: string): FenceMatch | undefined {
+  let fallback: FenceMatch | undefined;
   for (const [, , lang = "", body = ""] of text.matchAll(
-    /(`{3,}|~{3,})(?:[^\S\n]*([\w-]+))?[^\S\n]*\n?([\s\S]*?)(?:\1|$)/g,
+    /(`{3,}|~{3,})(?:[^\S\n]*([\w-]+))?[^\S\n]*\n?([\s\S]*?)(?:(?<=^|\n)[^\S\n]*\1|\1(?=[^\S\n]*(?:\n|$))|$)/g,
   )) {
     if (!/[[{]/.test(body)) continue;
-    if (/^json/i.test(lang)) return body;
-    fallback ??= body;
+    if (/^json/i.test(lang)) return { text: body, preferred: true };
+    fallback ??= { text: body, preferred: false };
   }
   return fallback;
 }
@@ -85,19 +95,40 @@ interface Located {
   value: Parsed;
 }
 
-function nextBracket(source: string, from: number): number {
-  const offset = source.slice(from).search(/[[{]/);
-  return offset === -1 ? -1 : from + offset;
+function isCommentAt(s: string, i: number): boolean {
+  const c = s[i];
+  if (c === "/") {
+    const next = s[i + 1];
+    return next === "/" || next === "*";
+  }
+  return c === "#" && /^[\s#]?$/.test(s[i + 1] ?? "");
 }
 
-/**
- * Find the most JSON-like value in a model reply. Prose often has brackets of
- * its own (`<thinking>maybe {x}</thinking>`, `[note]`), so each `{` / `[` is
- * tried and scored: quoted strings, numbers and literals count for it, bare
- * words and keys with no value count against it.
- */
-function locate(text: string): Located {
-  const source = fenceContent(text) ?? text;
+function isLineStart(s: string, i: number): boolean {
+  for (let k = i - 1; k >= 0; k--) {
+    const c = s[k] ?? "";
+    if (c === "\n") return true;
+    if (!WHITESPACE.has(c)) return false;
+  }
+  return true;
+}
+
+function nextBracket(source: string, from: number): number {
+  for (let i = from; i < source.length; i++) {
+    const c = source[i];
+    if (c === "[" || c === "{") return i;
+    if (c === "/" && source[i + 1] === "*") {
+      const end = source.indexOf("*/", i + 2);
+      i = end === -1 ? source.length : end + 1;
+    } else if (isLineStart(source, i) && isCommentAt(source, i)) {
+      const end = source.indexOf("\n", i);
+      i = end === -1 ? source.length : end;
+    }
+  }
+  return -1;
+}
+
+function scanBrackets(source: string): (Located & { score: number }) | undefined {
   let best: (Located & { score: number }) | undefined;
   let coveredUntil = -1;
   let tried = 0;
@@ -118,24 +149,45 @@ function locate(text: string): Located {
     if (parser.weak === 0) coveredUntil = Math.max(coveredUntil, end);
     start = nextBracket(source, Math.max(start + 1, coveredUntil));
   }
-  if (best) return best;
+  return best;
+}
 
+function scanScalar(source: string): Located {
   // No brackets: a bare scalar like `"hi"` or `true`. Plain prose or a fence prefix is not JSON.
   const trimmed = source.trim();
   if (trimmed === "`" || trimmed.startsWith("``")) {
     return { source: trimmed, start: 0, end: 0, value: MISSING };
   }
   const parser = new Parser(trimmed, 0);
+  parser.skipWs();
+  const start = parser.index;
+  const quoted = (trimmed[start] ?? "") in QUOTES;
   let value = parser.parseTop();
   const end = parser.index;
   parser.skipWs();
-  if (
-    !parser.atEnd ||
-    (typeof value === "string" && !((trimmed[0] ?? "") in QUOTES))
-  ) {
+  if (!parser.atEnd || (typeof value === "string" && !quoted)) {
     value = MISSING;
   }
-  return { source: trimmed, start: 0, end, value };
+  return { source: trimmed, start, end, value };
+}
+
+/**
+ * Find the most JSON-like value in a model reply. Prose often has brackets of
+ * its own (`<thinking>maybe {x}</thinking>`, `[note]`), so each `{` / `[` is
+ * tried and scored: quoted strings, numbers and literals count for it, bare
+ * words and keys with no value count against it.
+ */
+function locate(text: string): Located {
+  const fence = fenceContent(text);
+  if (fence) {
+    const best = scanBrackets(fence.text);
+    if (fence.preferred) return best ?? scanScalar(fence.text);
+    if (best && best.score > 0) return best;
+    const outside = scanBrackets(text);
+    if (outside && (!best || outside.score > best.score)) return outside;
+    return best ?? scanScalar(fence.text);
+  }
+  return scanBrackets(text) ?? scanScalar(text);
 }
 
 /**
@@ -193,9 +245,9 @@ class Parser {
 
   private atTokenComment(start: number): boolean {
     const c = this.peek();
-    if (c === "/" && (this.peek(1) === "/" || this.peek(1) === "*")) return true;
+    if (c === "/") return isCommentAt(this.s, this.i);
     const afterWs = this.i > start && WHITESPACE.has(this.s[this.i - 1] ?? "");
-    return afterWs && c === "#" && /^[\s#]?$/.test(this.peek(1));
+    return afterWs && isCommentAt(this.s, this.i);
   }
 
   skipWs(): void {
@@ -244,6 +296,11 @@ class Parser {
         this.i++;
         continue;
       }
+      if (c === ":") {
+        this.i++;
+        this.weak++;
+        continue;
+      }
 
       const key = c in QUOTES ? this.parseString(true) : this.parseBareKey();
       if (key === MISSING) {
@@ -254,13 +311,23 @@ class Parser {
       const hasColon = this.peek() === ":";
       if (hasColon) this.i++;
       this.skipWs();
+      while (hasColon && this.peek() === ":") {
+        this.i++;
+        this.weak++;
+        this.skipWs();
+      }
+      if (!hasColon && !(c in QUOTES) && ELLIPSES.includes(String(key))) continue;
       if (this.peek() === "," || this.peek() === "}" || this.peek() === "]") {
         if (!ELLIPSES.includes(String(key))) this.weak++; // key with no value
         continue;
       }
       if (!hasColon && !this.eof && !(c in QUOTES)) this.weak++;
       const value = this.parseValue();
-      if (value === MISSING) return out;
+      if (value === MISSING) {
+        if (this.eof) return out;
+        this.weak++;
+        continue;
+      }
       if (value === SKIP) continue;
       setOwn(out, String(key), value);
     }
@@ -279,6 +346,11 @@ class Parser {
       }
       if (c === ",") {
         this.i++;
+        continue;
+      }
+      if (c === ":") {
+        this.i++;
+        this.weak++;
         continue;
       }
       const value = this.parseValue();
@@ -342,7 +414,25 @@ class Parser {
     let j = this.i + 1;
     while (j < this.s.length && WHITESPACE.has(this.s[j] ?? "")) j++;
     if (this.s[j] === ",") return !this.isQuotedClause(j, close);
+    if (this.s[j] === close && j > this.i + 1 && this.isQuotedKeyAhead(j, close)) return true;
     return this.isValueBoundary(this.i + 1, j);
+  }
+
+  private isQuotedKeyAhead(quotePos: number, close: string): boolean {
+    for (let k = quotePos + 1; k < this.s.length; k++) {
+      const ch = this.s[k];
+      if (ch === "\n") return false;
+      if (ch === "\\") {
+        k++;
+        continue;
+      }
+      if (ch === close) {
+        k++;
+        while (k < this.s.length && this.s[k] !== "\n" && WHITESPACE.has(this.s[k] ?? "")) k++;
+        return this.s[k] === ":";
+      }
+    }
+    return false;
   }
 
   private isValueBoundary(from: number, wsEnd?: number): boolean {
@@ -355,8 +445,7 @@ class Parser {
       next === "" ||
       VALUE_TERMINATORS.has(next) ||
       /\n/.test(this.s.slice(from, j)) ||
-      next === "/" ||
-      next === "#"
+      isCommentAt(this.s, j)
     );
   }
 
@@ -374,17 +463,9 @@ class Parser {
   }
 
   private parseNumber(): Parsed {
-    const match = /^[-+]?(?:\d+\.?\d*|\.\d+)?(?:[eE][-+]?\d*)?/.exec(this.s.slice(this.i, this.i + 400));
-    const raw = match?.[0] ?? "";
+    NUMBER_RE.lastIndex = this.i;
+    const raw = NUMBER_RE.exec(this.s)?.[0] ?? "";
     if (raw === "" || !/\d/.test(raw)) {
-      if (/^[-+]?(?:Infinity|NaN)/.test(this.s.slice(this.i, this.i + 9))) {
-        this.i += raw.length;
-        return this.parseWord();
-      }
-      if (this.i + raw.length >= this.s.length) {
-        this.i = this.s.length;
-        return MISSING; // a lone "-" at the end of a stream
-      }
       return this.parseWord();
     }
     this.i += raw.length;

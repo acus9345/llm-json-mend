@@ -38,6 +38,10 @@ describe("parseJson", () => {
     ["missing colon", '{"a" 1}', { a: 1 }],
     ["mismatched closer", '{"a": [1, 2}', { a: [1, 2] }],
     ["empty containers", "{ , }", {}],
+    ["duplicate colons in object", '{"a":: 1, "b": :, "c": 2}', { a: 1, c: 2 }],
+    ["stray colon in array", "[1, : 2, 3]", [1, 2, 3]],
+    ["numbers longer than 400 characters", `[0.${"0".repeat(405)}1, ${"1".repeat(405)},]`, [0, null]],
+    ["signed non-finite prefixes on identifiers", '{"a": -Infinity_extra, "b": +NaN_value}', { a: "-Infinity_extra", b: "+NaN_value" }],
   ])("fixes %s", (_name, input, expected) => {
     expect(parseJson(input)).toEqual(expected);
     expect(safeParseJson(input)).toMatchObject({ success: true, repaired: true });
@@ -82,6 +86,10 @@ describe("parseJson", () => {
     expect(parseJson("`hi`")).toBe("hi");
     expect(parseJson("True")).toBe(true);
     expect(parseJson("42 // the answer")).toBe(42);
+    expect(parseJson('// header\n"hello"')).toBe("hello");
+    expect(parseJson("/* note */ 'hello'")).toBe("hello");
+    expect(parseJson('# note\n"hello"')).toBe("hello");
+    expect(() => parseJson("// header\nplain prose")).toThrow(JsonMendError);
   });
 });
 
@@ -93,6 +101,9 @@ describe("truncated / streaming input", () => {
     ['{"a": 1, "b":', { a: 1 }],
     ['{"a": 1, "ok": tr', { a: 1 }],
     ['{"a": -', {}],
+    ['{"a": - ', {}],
+    ['{"a": -Inf', {}],
+    ['{"a": +Na', {}],
     ['{"a": 1.5e', { a: 1.5 }],
     ['{"s": "caf\\u00', { s: "caf" }],
     ['{"s": "end\\', { s: "end" }],
@@ -161,10 +172,17 @@ describe("real model replies", () => {
     ["a code fence with braces first", "```js\nconst x = {a}\n```\n```json\n{\"ok\": true}\n```", { ok: true }],
     ["a space before the json fence tag", "```js\nconst x = {a}\n```\n``` json\n{\"ok\": true}\n```", { ok: true }],
     ["a four-backtick fence containing triple backticks", '````json\n{"md": "```js\\nhi\\n```"}\n````', { md: "```js\nhi\n```" }],
+    ["a three-backtick fence containing inline triple backticks", '```json\n{"example": "use ``` here", "md": "```js\\nhi\\n```", "count": 2}\n```', { example: "use ``` here", md: "```js\nhi\n```", count: 2 }],
+    ["a tilde fence with inline tildes", '~~~\n{"s": "a ~~~ b", "ok": true}\n~~~', { s: "a ~~~ b", ok: true }],
+    ["a non-JSON fence with template braces before outside JSON", '```bash\necho "${USER}"\n```\n{"ok": true}', { ok: true }],
     ["a tilde fence", '~~~json\n{"ok": true}\n~~~', { ok: true }],
     ["an untagged fence", "```\n{'ok': True}\n```", { ok: true }],
     ["inner quote then comma", '{"q": "He said "hi", then left"}', { q: 'He said "hi", then left' }],
     ["inner quote then comma before missing comma newline", '{\n  "q": "He said "hi", then left"\n  "a": 1\n}', { q: 'He said "hi", then left', a: 1 }],
+    ["inner quotes followed by slash or hash token", '{"path": "Use "foo"/bar", "item": "Pick "A" #1"}', { path: 'Use "foo"/bar', item: 'Pick "A" #1' }],
+    ["missing comma before quoted key on same line", '{"a": "hello" "b": "world"}', { a: "hello", b: "world" }],
+    ["comment with unclosed bracket before real JSON", '// TODO: [1, 2\n/* {note */\n{"real": 1, "ok": true}', { real: 1, ok: true }],
+    ["URL before JSON on the same line", 'See https://example.com/a {"ok": true}', { ok: true }],
     ["inline comments after literals and bare keys", '{\n  "ok": true // done\n  flag: True # py\n  name /* note */: "Ada",\n  extra: false /* end */,\n}', { ok: true, flag: true, name: "Ada", extra: false }],
     ["mismatched ] after key colon inside an array", '{"items": [{"a": ], "other": 2}', { items: [{}], other: 2 }],
     ["bare values after a quoted one", '["x", y, "z"]', ["x", "y", "z"]],
@@ -172,6 +190,7 @@ describe("real model replies", () => {
     ["URLs inside strings", '{"u": "https://x.com/a", "b": 1,}', { u: "https://x.com/a", b: 1 }],
     ["# in unquoted values", "{color: #fff, n: 1}", { color: "#fff", n: 1 }],
     ["... placeholders", '{"items": [1, 2, ...], ...}', { items: [1, 2] }],
+    ["ellipsis without comma before next object key", '{"a": 1, ...\n "b": 2, …\n c: 3}', { a: 1, b: 2, c: 3 }],
     ["… placeholders", '["a", …]', ["a"]],
     ["a JS assignment", "const data = {a: 1, b: 'two'};", { a: 1, b: "two" }],
     ["unquoted keys with spaces", "{first name: 'Ada'}", { "first name": "Ada" }],
@@ -244,11 +263,23 @@ describe("schemas", () => {
     expect(() => parseWithSchema("{}", schema)).toThrow("not an array");
   });
 
-  it("rejects async Standard Schemas", () => {
+  it("rejects async Standard Schemas (including custom thenables)", async () => {
     const Async: StandardSchemaV1<number> = {
       "~standard": { version: 1, validate: async (v) => ({ value: v as number }) },
     };
+    const Thenable: StandardSchemaV1<number> = {
+      "~standard": {
+        version: 1,
+        validate: (v) =>
+          ({
+            then: (resolve: (r: { value: number }) => unknown) =>
+              Promise.resolve(resolve({ value: v as number })),
+          }) as unknown as Promise<{ value: number }>,
+      },
+    };
     expect(() => parseWithSchema("1", Async)).toThrow(/parseWithSchemaAsync/);
+    expect(() => parseWithSchema("1", Thenable)).toThrow(/parseWithSchemaAsync/);
+    await expect(parseWithSchemaAsync("1", Thenable)).resolves.toBe(1);
   });
 
   it("validates async schemas with the async variants", async () => {
@@ -260,9 +291,9 @@ describe("schemas", () => {
   });
 
   it("types partial values as deep partials", () => {
-    const value = parsePartial<{ user: { name: string }; tags: string[] }>('{"user": {');
+    const value = parsePartial<{ user: { name: string }; tags: string[]; readonly flags: readonly string[] }>('{"user": {');
     expectTypeOf(value).toEqualTypeOf<
-      { user?: { name?: string }; tags?: string[] } | undefined
+      { user?: { name?: string }; tags?: string[]; readonly flags?: readonly string[] } | undefined
     >();
     expect(value).toEqual({ user: {} });
   });
