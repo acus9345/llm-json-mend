@@ -317,3 +317,48 @@ describe("robustness", () => {
     }
   });
 });
+
+describe("keeps the meaning of unquoted values", () => {
+  it.each([
+    ["{date: 2024-01-15, ok: true}", { date: "2024-01-15", ok: true }],
+    ["{at: 2024-01-15T10:30:00Z}", { at: "2024-01-15T10:30:00Z" }],
+    ["{v: 1.2.3, ip: 192.168.0.1}", { v: "1.2.3", ip: "192.168.0.1" }],
+    ["{time: 10:30, size: 10px, pct: 50%}", { time: "10:30", size: "10px", pct: "50%" }],
+    ["{phone: 555-1234, id: 3a5f, short: 12e}", { phone: "555-1234", id: "3a5f", short: "12e" }],
+    ["{n: 1_000, hex: 0x1F, half: 1/2}", { n: "1_000", hex: "0x1F", half: "1/2" }],
+    ['{"price": 1,234, "big": 1,234,567.5}', { price: 1234, big: 1234567.5 }],
+    ["{url: https://example.com/a?b=1, n: 1}", { url: "https://example.com/a?b=1", n: 1 }],
+    ["{a: 5// five\n, b: 6/* six */}", { a: 5, b: 6 }],
+  ])("%s", (text, expected) => {
+    expect(parseJson(text)).toEqual(expected);
+  });
+
+  it("prefers an object over the values nested in it", () => {
+    expect(parseJson('{status: done, owner: Ada, tags: ["a", "b"]}')).toEqual({ status: "done", owner: "Ada", tags: ["a", "b"] });
+    expect(parseJson('See [1]. {status: done, meta: {"x": 1}}')).toEqual({ status: "done", meta: { x: 1 } });
+    expect(parseJson('{name: string, ok: true} gives {"x": "y"}')).toEqual({ x: "y" });
+  });
+
+  it("keeps backslashes the model forgot to escape", () => {
+    expect(parseJson(String.raw`{"re": "\d+\w", "path": "C:\Users\ada", "price": "\$5"}`)).toEqual({
+      re: String.raw`\d+\w`,
+      path: String.raw`C:\Users\ada`,
+      price: "$5",
+    });
+  });
+});
+
+describe("code fences inside strings", () => {
+  const value = { answer: "Use ```json\n{\"a\": 1}\n``` here", n: 1 };
+  const json = JSON.stringify(value);
+
+  it("reads the JSON around the fence", () => {
+    expect(parseJson(json.replace(/}$/, ",}"))).toEqual(value);
+    expect(parseJson("Answer:\n" + json)).toEqual(value);
+    expect(parseJson(json.slice(0, -1))).toEqual(value);
+  });
+
+  it("still reads a real fence after an unclosed bracket in prose", () => {
+    expect(parseJson('[see "below ```json\n{"a": 1}\n```')).toEqual({ a: 1 });
+  });
+});

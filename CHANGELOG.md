@@ -1,5 +1,16 @@
 ﻿# Changelog
 
+## [Unreleased]
+
+### Fixed
+
+- Unquoted dates, versions, times, phone numbers and similar values are kept whole: `{date: 2024-01-15}` gave `2024`, `{size: 10px}` gave `10`, `{n: 1_000}` gave `1`. They're strings now.
+- `1,234` as an object value is `1234`. It was `1`.
+- Unquoted URLs are kept whole. `{url: https://example.com, n: 1}` gave `{ url: "https" }` and lost everything after it on the line.
+- An object with mostly unquoted values is no longer dropped in favor of a list or object inside it: `{status: done, owner: Ada, tags: ["a", "b"]}` gave `["a", "b"]`.
+- A code fence inside a JSON string is no longer mistaken for the fence around the JSON.
+- A backslash before a letter or digit that isn't a JSON escape is kept, so `"\d+"` and `"C:\Users"` keep theirs.
+
 ## [0.3.2] - 2026-12-07
 
 ### Fixed

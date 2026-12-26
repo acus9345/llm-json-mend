@@ -55,6 +55,10 @@ const LITERALS = new Map<string, unknown>([
 ]);
 const ELLIPSES = ["...", "…"];
 const NUMBER_RE = /[-+]?(?:\d+\.?\d*|\.\d+)?(?:[eE][-+]?\d*)?/y;
+/** What follows a number that is really the start of an unquoted date, version, id, time or size. */
+const NUMBER_TAIL_RE = /[\p{L}\p{N}_%+*=\\-]|\.\d|:\d|\/(?![/*])/uy;
+/** `1,234` as an object value. A key can't be a bare number followed by `,` or `}`, so the comma is part of the number. */
+const GROUPED_NUMBER_RE = /[-+]?\d{1,3}(?:,\d{3})+(?:\.\d+)?(?=\s*[,}])/y;
 
 /** Thrown when no JSON value can be recovered from the input. */
 export class JsonMendError extends Error {
@@ -69,6 +73,7 @@ export class JsonMendError extends Error {
 
 interface FenceMatch {
   text: string;
+  index: number;
   preferred: boolean;
 }
 
@@ -78,12 +83,12 @@ interface FenceMatch {
  */
 function fenceContent(text: string): FenceMatch | undefined {
   let fallback: FenceMatch | undefined;
-  for (const [, , lang = "", body = ""] of text.matchAll(
+  for (const { index, 2: lang = "", 3: body = "" } of text.matchAll(
     /(`{3,}|~{3,})(?:[^\S\n]*([\w-]+))?[^\S\n]*\n?([\s\S]*?)(?:(?<=^|\n)[^\S\n]*\1|\1(?=[^\S\n]*(?:\n|$))|$)/g,
   )) {
     if (!/[[{]/.test(body)) continue;
-    if (/^json/i.test(lang)) return { text: body, preferred: true };
-    fallback ??= { text: body, preferred: false };
+    if (/^json/i.test(lang)) return { text: body, index, preferred: true };
+    fallback ??= { text: body, index, preferred: false };
   }
   return fallback;
 }
@@ -128,8 +133,14 @@ function nextBracket(source: string, from: number): number {
   return -1;
 }
 
-function scanBrackets(source: string): (Located & { score: number }) | undefined {
-  let best: (Located & { score: number }) | undefined;
+interface Candidate extends Located {
+  score: number;
+  bareKeys: number;
+}
+
+function scanBrackets(source: string): Candidate | undefined {
+  let best: Candidate | undefined;
+  let outer: Candidate | undefined;
   let coveredUntil = -1;
   let tried = 0;
   let budget = PARSE_BUDGET * source.length + 1000;
@@ -139,11 +150,16 @@ function scanBrackets(source: string): (Located & { score: number }) | undefined
     const end = parser.index;
     const score = parser.strong - parser.weak;
     budget -= end - start;
+    let found: Candidate = { source, start, end, value, score, bareKeys: parser.bareKeys };
+    // `{status: done, tags: ["a", "b"]}`: bare words cost the object points, but its keys show
+    // that the list belongs to it. The list then counts for the object, not against it.
+    if (outer && start < outer.end && outer.score + outer.bareKeys >= score) found = { ...outer, score };
+    else outer = found;
     if (
       value !== MISSING &&
-      (!best || score > best.score || (score === best.score && end - start > best.end - best.start))
+      (!best || score > best.score || (score === best.score && found.end - found.start > best.end - best.start))
     ) {
-      best = { source, start, end, value, score };
+      best = found;
     }
     // A clean parse already accounts for the brackets nested inside it.
     if (parser.weak === 0) coveredUntil = Math.max(coveredUntil, end);
@@ -171,6 +187,21 @@ function scanScalar(source: string): Located {
   return { source: trimmed, start, end, value };
 }
 
+/** The JSON around the fence at `fenceIndex`, if that fence is only text inside one of its strings. */
+function enclosing(text: string, fenceIndex: number): Located | undefined {
+  let budget = PARSE_BUDGET * text.length + 1000;
+  let start = nextBracket(text, 0);
+  while (start !== -1 && start < fenceIndex && budget > 0) {
+    const parser = new Parser(text, start, fenceIndex);
+    const value = parser.parseTop();
+    const end = parser.index;
+    if (parser.markInString && parser.strong + parser.bareKeys > parser.weak && value !== MISSING) return { source: text, start, end, value };
+    budget -= end - start;
+    start = nextBracket(text, start + 1);
+  }
+  return undefined;
+}
+
 /**
  * Find the most JSON-like value in a model reply. Prose often has brackets of
  * its own (`<thinking>maybe {x}</thinking>`, `[note]`), so each `{` / `[` is
@@ -180,6 +211,8 @@ function scanScalar(source: string): Located {
 function locate(text: string): Located {
   const fence = fenceContent(text);
   if (fence) {
+    const whole = enclosing(text, fence.index);
+    if (whole) return whole;
     const best = scanBrackets(fence.text);
     if (fence.preferred) return best ?? scanScalar(fence.text);
     if (best && best.score > 0) return best;
@@ -212,11 +245,16 @@ class Parser {
   strong = 0;
   /** Tokens that look like prose. */
   weak = 0;
+  /** Unquoted keys followed by a colon. */
+  bareKeys = 0;
+  /** Whether `mark` turned out to be inside a string. */
+  markInString = false;
   private i: number;
 
   constructor(
     private readonly s: string,
     start: number,
+    private readonly mark = -1,
   ) {
     this.i = start;
   }
@@ -309,7 +347,10 @@ class Parser {
       }
       this.skipWs();
       const hasColon = this.peek() === ":";
-      if (hasColon) this.i++;
+      if (hasColon) {
+        this.i++;
+        if (!(c in QUOTES)) this.bareKeys++;
+      }
       this.skipWs();
       while (hasColon && this.peek() === ":") {
         this.i++;
@@ -322,7 +363,7 @@ class Parser {
         continue;
       }
       if (!hasColon && !this.eof && !(c in QUOTES)) this.weak++;
-      const value = this.parseValue();
+      const value = this.parseGroupedNumber() ?? this.parseValue();
       if (value === MISSING) {
         if (this.eof) return out;
         this.weak++;
@@ -374,6 +415,13 @@ class Parser {
   }
 
   private parseString(isKey = false): Parsed {
+    const start = this.i;
+    const text = this.readString(isKey);
+    if (start < this.mark && this.mark < this.i) this.markInString = true;
+    return text;
+  }
+
+  private readString(isKey: boolean): Parsed {
     const close = QUOTES[this.peek()] ?? '"';
     this.i++;
     this.strong++;
@@ -387,7 +435,7 @@ class Parser {
           const hex = this.s.slice(this.i + 2, this.i + 6);
           if (!/^[0-9a-fA-F]{4}$/.test(hex)) {
             if (this.i + 6 > this.s.length) break; // truncated escape
-            out += "u";
+            out += "\\u";
             this.i += 2;
             continue;
           }
@@ -395,7 +443,8 @@ class Parser {
           this.i += 6;
           continue;
         }
-        out += ESCAPES[next] ?? next;
+        // `\d` in a regex or `C:\Users` is a backslash the model forgot to escape, not a stray one.
+        out += ESCAPES[next] ?? (/[A-Za-z0-9]/.test(next) ? `\\${next}` : next);
         this.i += 2;
         continue;
       }
@@ -462,22 +511,45 @@ class Parser {
     return this.isValueBoundary(comma + clause[0].length);
   }
 
+  private parseGroupedNumber(): number | undefined {
+    GROUPED_NUMBER_RE.lastIndex = this.i;
+    const raw = GROUPED_NUMBER_RE.exec(this.s)?.[0];
+    if (raw === undefined) return undefined;
+    this.i += raw.length;
+    this.strong++;
+    return Number(raw.replaceAll(",", ""));
+  }
+
   private parseNumber(): Parsed {
     NUMBER_RE.lastIndex = this.i;
     const raw = NUMBER_RE.exec(this.s)?.[0] ?? "";
-    if (raw === "" || !/\d/.test(raw)) {
+    const end = this.i + raw.length;
+    NUMBER_TAIL_RE.lastIndex = end;
+    const cutExponent = /[eE][-+]?$/.test(raw) && end < this.s.length;
+    if (raw === "" || !/\d/.test(raw) || cutExponent || NUMBER_TAIL_RE.test(this.s)) {
       return this.parseWord();
     }
-    this.i += raw.length;
+    this.i = end;
     this.strong++;
     const value = Number(raw.replace(/[eE][-+]?$/, ""));
     return Number.isFinite(value) ? value : null;
   }
 
+  /** The colon in `10:30` or `user:42`, with no space on either side, belongs to the word. */
+  private isInnerColon(start: number): boolean {
+    return this.i > start && /[\p{L}\p{N}_]/u.test(this.peek(-1)) && /[\p{L}\p{N}_]/u.test(this.peek(1));
+  }
+
   private parseWord(): Parsed {
     const start = this.i;
-    while (!this.eof && !/[,:{}[\]\n]/.test(this.peek()) && !this.atTokenComment(start)) {
-      this.i++;
+    while (!this.eof && !this.atTokenComment(start)) {
+      if (this.s.startsWith("://", this.i)) {
+        this.i += 3; // a URL, not a comment
+      } else if (/[,{}[\]\n]/.test(this.peek()) || (this.peek() === ":" && !this.isInnerColon(start))) {
+        break;
+      } else {
+        this.i++;
+      }
     }
     const word = this.s.slice(start, this.i).trim();
     if (word === "") {
